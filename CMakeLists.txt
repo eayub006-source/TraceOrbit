@@ -41,4 +41,53 @@ if(TRACEORBIT_BUILD_UI)
     endif()
 endif()
 
+if(TRACEORBIT_BUILD_TESTS)
+    enable_testing()
+    find_package(GTest QUIET)
+    if(GTest_FOUND)
+        message(STATUS "TraceOrbit: GoogleTest found — register test executables as module tests land")
+        # Example for future module PRs:
+        #   add_executable(GraphTests tests/GraphTests.cpp src/routing/...)
+        #   target_link_libraries(GraphTests PRIVATE traceorbit_core GTest::gtest_main)
+        #   add_test(NAME GraphTests COMMAND GraphTests)
+    else()
+        message(STATUS "TraceOrbit: GoogleTest NOT found — install it or add a vendored copy before tests are enabled")
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Eshal Ayub: shipment, cargo & economic management (feature/eshal-module).
+# Core logic depends only on traceorbit_core; nothing here links Raylib.
+# ---------------------------------------------------------------------------
+add_library(traceorbit_logistics STATIC
+    include/logistics/Economics.cpp
+    include/logistics/InputValidation.cpp
+    include/logistics/Inventory.cpp
+    include/logistics/VehicleManager.cpp
+    include/logistics/Marketplace.cpp
+    include/logistics/TransactionManager.cpp
+    include/logistics/ShipmentManager.cpp
+    include/logistics/TradeOptimizer.cpp
+    include/logistics/LogisticsService.cpp
+)
+target_link_libraries(traceorbit_logistics PUBLIC traceorbit_core)
+
+add_library(traceorbit_storage STATIC include/storage/FileManager.cpp)
+target_link_libraries(traceorbit_storage PUBLIC traceorbit_logistics)
+
+add_library(traceorbit_app STATIC src/Application.cpp)
+target_link_libraries(traceorbit_app PUBLIC traceorbit_storage)
+
+add_executable(TraceOrbit src/main.cpp)
+target_link_libraries(TraceOrbit PRIVATE traceorbit_app)
+
+if(TRACEORBIT_BUILD_TESTS)
+    enable_testing()
+    # Self-contained test executable (no GoogleTest dependency) so the module's
+    # tests run on a clean checkout.
+    add_executable(ShipmentTests tests/ShipmentTests.cpp)
+    target_link_libraries(ShipmentTests PRIVATE traceorbit_app)
+    add_test(NAME ShipmentTests COMMAND ShipmentTests)
+endif()
+
 message(STATUS "TraceOrbit configured (C++${CMAKE_CXX_STANDARD}, core-only baseline)")

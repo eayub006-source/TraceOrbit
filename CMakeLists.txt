@@ -23,7 +23,7 @@ option(TRACEORBIT_BUILD_TESTS "Enable test discovery (GoogleTest; optional)" OFF
 option(TRACEORBIT_BUILD_UI "Enable Raylib visualization target (optional)" OFF)
 
 # Header-only core interface: shared contracts and configuration.
-# Module .cpp files will be registered here as Stage 3 implementation is merged.
+# Module libraries are registered below (Eshal); other members add theirs the same way.
 add_library(traceorbit_core INTERFACE)
 target_include_directories(traceorbit_core INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -54,5 +54,22 @@ if(TRACEORBIT_BUILD_TESTS)
         message(STATUS "TraceOrbit: GoogleTest NOT found — install it or add a vendored copy before tests are enabled")
     endif()
 endif()
+
+# ---------------------------------------------------------------------------
+# Eshal Ayub: shipment, cargo & economic management (feature/eshal-module).
+# Core logic depends only on traceorbit_core; nothing here links Raylib.
+# ---------------------------------------------------------------------------
+add_library(traceorbit_logistics STATIC
+    include/logistics/Economics.cpp
+    include/logistics/InputValidation.cpp
+    include/logistics/Inventory.cpp
+    include/logistics/VehicleManager.cpp
+    include/logistics/Marketplace.cpp
+    include/logistics/TransactionManager.cpp
+    include/logistics/ShipmentManager.cpp
+    include/logistics/TradeOptimizer.cpp
+    include/logistics/LogisticsService.cpp
+)
+target_link_libraries(traceorbit_logistics PUBLIC traceorbit_core)
 
 message(STATUS "TraceOrbit configured (C++${CMAKE_CXX_STANDARD}, core-only baseline)")

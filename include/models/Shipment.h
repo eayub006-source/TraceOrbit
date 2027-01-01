@@ -48,8 +48,9 @@ struct Shipment {
     // Historical financial snapshot (credits).
     long long purchaseCost = 0;
     long long sellingRevenue = 0;
-    long long transportCost = 0;        // planned or actual, depending on status
-    long long otherExpenses = 0;        // includes additionalRouteExpense on reroute
+    long long transportCost = 0;        // planned route cost captured at creation (immutable)
+    long long actualRouteCost = 0;      // cost of the route currently in use (updated on reroute)
+    long long otherExpenses = 0;        // accumulated route-related expense from reroutes
     long long grossProfit = 0;
     long long netProfit = 0;
     long long expectedNetProfit = 0;    // immutable forecast captured at dispatch

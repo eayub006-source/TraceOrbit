@@ -30,7 +30,9 @@ enum class ValidationErrorCode {
     InvalidTransition,
     NotConnected,
     Overflow,
-    InvalidFormat
+    InvalidFormat,
+    EmptyCargo,
+    InvalidRoute
 };
 
 struct ValidationResult {

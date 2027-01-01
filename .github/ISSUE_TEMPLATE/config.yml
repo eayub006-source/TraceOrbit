@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Contributing & Git workflow
+    url: https://github.com/eayub006-source/TraceOrbit/blob/main/CONTRIBUTING.md
+    about: Branch naming, Conventional Commits, coding standards and PR rules
+  - name: Shared architecture
+    url: https://github.com/eayub006-source/TraceOrbit/blob/main/docs/architecture/PROJECT_ARCHITECTURE.md
+    about: Module boundaries, shared data models, and unresolved interface decisions

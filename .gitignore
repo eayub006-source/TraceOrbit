@@ -1,0 +1,43 @@
+# --- Build outputs (CMake / Make / compilers) ---
+/build/
+/build-*/
+cmake-build-*/
+out/
+bin/
+lib/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+Testing/
+
+# --- IDE / editor caches ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.vs/
+
+# --- Generated investigation reports (data/ CSVs are source data, not ignored) ---
+/reports/*
+!/reports/.gitkeep
+!/reports/README.md
+
+# --- OS / environment / secrets ---
+.DS_Store
+Thumbs.db
+.env
+.env.*
+*.key
+*.pem
+credentials*

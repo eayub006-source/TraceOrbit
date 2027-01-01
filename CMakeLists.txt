@@ -72,4 +72,7 @@ add_library(traceorbit_logistics STATIC
 )
 target_link_libraries(traceorbit_logistics PUBLIC traceorbit_core)
 
+add_library(traceorbit_storage STATIC include/storage/FileManager.cpp)
+target_link_libraries(traceorbit_storage PUBLIC traceorbit_logistics)
+
 message(STATUS "TraceOrbit configured (C++${CMAKE_CXX_STANDARD}, core-only baseline)")

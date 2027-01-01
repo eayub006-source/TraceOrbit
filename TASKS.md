@@ -10,7 +10,7 @@ Tasks are derived strictly from the four implementation guides in `docs/implemen
 |---|---|---|
 | **Completed** | Repository setup only (6 items) | Verified file/config creation; no implementation claimed |
 | **In progress** | None | Move a task here only when actively coding on your feature branch |
-| **Review** | None | Move a task here when its PR is open and awaiting teammate review |
+| **Review** | Eshal E-01..E-07 (`feature/eshal-module`, PR open, not merged) | Move a task here when its PR is open and awaiting teammate review |
 | **Not started** | All implementation, testing, integration and visualization tasks | Start after Stage 2 interface freeze (see `DEVELOPMENT_ROADMAP.md`) |
 
 ---
@@ -38,7 +38,17 @@ Tasks are derived strictly from the four implementation guides in `docs/implemen
 
 ## Review
 
-*None.*
+*Eshal Ayub, `feature/eshal-module`. PR open against `main`, not merged. Each row lists the verification that has run locally. Move a task to Completed only after merge and a clean-checkout re-run.*
+
+| ID | Task | Verification (local) |
+|---|---|---|
+| E-01 | Custom `HashTable<K,V>` (FNV-1a, separate chaining, rehash above 0.75) | Collision, duplicate, missing key, remove head/middle/tail, rehash and retrieve all keys: `ShipmentTests` pass, also under ASan/UBSan |
+| E-02 | Custom `DoublyLinkedList<T>` and `Stack<T>`; undo/redo on `LogisticsService` | Bidirectional traversal; undo→redo exact restore; new command after undo clears redo; tracking history untouched: `ShipmentTests` pass |
+| E-03 | Models `Shipment`, `Vehicle`, `CargoItem`, `Transaction` | Compile standalone; planned and actual route cost fields present. **Not yet agreed at Stage 2 freeze** |
+| E-04 | `ShipmentManager` CRUD, `ValidationResult`, assignment, status updates | Duplicate, unknown, non-positive, overweight, negative inputs rejected with field-specific reason. Tracking-event creation **not implemented** (awaits Momna's `TrackingEvent`) |
+| E-05 | `Inventory` and `VehicleManager` | V-05: capacity 400; 10 Iron × 5 = 50 fits; 401 rejected, 400 accepted; vehicle released on arrival or cancellation: `ShipmentTests` pass |
+| E-06 | `Marketplace`, `TradeOptimizer`, `TransactionManager`, `ProfitMaxHeap` ranking | PRD expected net profit 1150; reroute +150 → 1000; deterministic tie-break: `ShipmentTests` pass. Reroute baseline interpretation pending confirmation (see ESHAL_MODULE.md §7) |
+| E-07 | `FileManager` CSV, `Application`, `main.cpp` | Save/load round-trip, all-or-nothing load; console smoke run; `main.cpp` only initializes, runs, shuts down. CSV column names **provisional** (D9) |
 
 ---
 

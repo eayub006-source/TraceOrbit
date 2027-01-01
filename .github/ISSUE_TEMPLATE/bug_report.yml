@@ -1,0 +1,45 @@
+name: Bug report
+description: Report incorrect behavior in an implemented algorithm, model, or UI
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: Module
+      options:
+        - Transportation Graph & Route Optimization (Fahad)
+        - Shipment, Cargo & Economics (Eshal)
+        - Tracking, Timeline & Investigation (Momna)
+        - Relationship Graph & Visualization (Ayan)
+        - Shared / Build / CMake
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact input data, routeVersion, and commands.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Include the guide formula or acceptance-test value.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include logs, output, or screenshots.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, compiler, CMake version, optional Raylib/GoogleTest versions.
+    validations:
+      required: false

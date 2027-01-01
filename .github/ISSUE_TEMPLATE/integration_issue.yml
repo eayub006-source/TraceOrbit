@@ -1,0 +1,38 @@
+name: Integration issue
+description: Cross-module contract, shared header, CSV schema, or merge conflict resolution
+title: "[Integration] "
+labels: ["integration"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this for shared-interface changes (D3–D10 in `PROJECT_ARCHITECTURE.md §12`),
+        module wiring, or conflicts in `include/Config.h`, `include/models/`, or CSV schemas.
+        All affected members must approve before an interface-change PR is merged.
+  - type: textarea
+    id: context
+    attributes:
+      label: Context and affected modules / members
+    validations:
+      required: true
+  - type: textarea
+    id: conflict
+    attributes:
+      label: Inconsistency or integration problem
+      description: Link the guide sections or conflicting declarations.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed shared contract
+      description: Exact header declarations, status tokens, or CSV column changes.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact and verification plan
+      description: Which consumer files must change, and the clean-build/test check that proves compatibility.
+    validations:
+      required: true

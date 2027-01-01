@@ -1,0 +1,61 @@
+name: Feature request
+description: Propose a new capability within your assigned module's implementation guide
+title: "[Feature] "
+labels: ["feature"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check your implementation guide in `docs/implementation-guides/` and `TASKS.md` first.
+        Do not add responsibilities outside the four guides without team agreement.
+  - type: dropdown
+    id: module
+    attributes:
+      label: Module
+      options:
+        - Transportation Graph & Route Optimization (Fahad)
+        - Shipment, Cargo & Economics (Eshal)
+        - Tracking, Timeline & Investigation (Momna)
+        - Relationship Graph & Visualization (Ayan)
+        - Shared / Cross-module
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Priority tier (guide §10)
+      options:
+        - "P0 — core end-to-end demo"
+        - "P1 — advanced DSA"
+        - "P2 — polish"
+    validations:
+      required: true
+  - type: textarea
+    id: requirement
+    attributes:
+      label: Requirement and source
+      description: Cite the guide section / acceptance test that requires this feature.
+      placeholder: "Guide §2 / §5: ..."
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed implementation
+      description: Custom data structures, algorithms, files owned, and formulas.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Concrete numerical or behavioral checks that must pass.
+    validations:
+      required: true
+  - type: textarea
+    id: integration
+    attributes:
+      label: Integration impact
+      description: Shared headers, CSV schemas, or other modules affected.
+    validations:
+      required: false

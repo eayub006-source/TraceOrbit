@@ -73,12 +73,12 @@ public:
     }
 
     void push(const T& value) {
-        if (size_ == capacity_) reserve(capacity_ * 2);
+        if (size_ == capacity_) reserve(capacity_ > 0 ? capacity_ * 2 : 1);  // also revives a moved-from stack
         data_[size_++] = value;
     }
 
     void push(T&& value) {
-        if (size_ == capacity_) reserve(capacity_ * 2);
+        if (size_ == capacity_) reserve(capacity_ > 0 ? capacity_ * 2 : 1);
         data_[size_++] = std::move(value);
     }
 

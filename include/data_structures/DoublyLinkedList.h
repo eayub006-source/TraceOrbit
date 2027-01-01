@@ -143,6 +143,21 @@ public:
         return false;
     }
 
+    // Inserts value so that it becomes element `index` (0 <= index <= size()).
+    // Returns false for out-of-range indices.
+    bool insertAt(std::size_t index, const T& value) {
+        if (index > size_) return false;
+        if (index == 0) { pushFront(value); return true; }
+        if (index == size_) { pushBack(value); return true; }
+        Node* cur = head_;
+        for (std::size_t i = 0; i < index; ++i) cur = cur->next;
+        Node* node = new Node(value, cur->prev, cur);
+        cur->prev->next = node;
+        cur->prev = node;
+        ++size_;
+        return true;
+    }
+
     bool removeAt(std::size_t index) {
         if (index >= size_) return false;
         Node* cur = head_;

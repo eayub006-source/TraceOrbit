@@ -7,6 +7,7 @@
 // worst case O(n) when all keys collide in one bucket.
 // Duplicate-key policy: insert() rejects duplicates; update() requires an
 // existing key; insertOrUpdate() handles both.
+// A moved-from table is valid only for destruction or assignment.
 
 #include <cstddef>
 #include <functional>

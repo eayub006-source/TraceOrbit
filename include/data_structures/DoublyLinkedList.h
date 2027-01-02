@@ -45,9 +45,16 @@ private:
 public:
     DoublyLinkedList() noexcept : head_(nullptr), tail_(nullptr), size_(0) {}
 
+    // Strong guarantee: if copying an element throws, every node allocated so
+    // far is released before the exception propagates.
     DoublyLinkedList(const DoublyLinkedList& other)
         : head_(nullptr), tail_(nullptr), size_(0) {
-        copyFrom(other);
+        try {
+            copyFrom(other);
+        } catch (...) {
+            destroyNodes();
+            throw;
+        }
     }
 
     DoublyLinkedList& operator=(const DoublyLinkedList& other) {
@@ -183,12 +190,12 @@ public:
     // Apply fn to each element from head to tail / tail to head.
     template <typename Fn>
     void traverseForward(Fn fn) const {
-        for (Node* cur = head_; cur != nullptr; cur = cur->next) fn(cur->data);
+        for (const Node* cur = head_; cur != nullptr; cur = cur->next) fn(cur->data);
     }
 
     template <typename Fn>
     void traverseBackward(Fn fn) const {
-        for (Node* cur = tail_; cur != nullptr; cur = cur->prev) fn(cur->data);
+        for (const Node* cur = tail_; cur != nullptr; cur = cur->prev) fn(cur->data);
     }
 
     template <typename Fn>

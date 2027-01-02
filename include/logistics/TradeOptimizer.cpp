@@ -53,6 +53,9 @@ ValidationResult TradeOptimizer::evaluateTrade(int originPlanetID, int destinati
                                       "no route from planet " + std::to_string(originPlanetID) +
                                           " to planet " + std::to_string(destinationPlanetID));
     }
+    // A route's cost must be non-negative before any profit is derived from it.
+    check = InputValidation::validateNonNegative("transportCost", route.totalCost);
+    if (!check.valid) return check;
 
     TradeRecommendation trade;
     trade.originPlanetID = originPlanetID;
@@ -83,15 +86,28 @@ ValidationResult TradeOptimizer::evaluateTrade(int originPlanetID, int destinati
 ValidationResult TradeOptimizer::recommend(const std::string& resourceName, long long quantity,
                                            long long vehicleCapacity, OptimizationMode mode, int topK,
                                            DoublyLinkedList<TradeRecommendation>& outRanked) const {
+    // All argument checks run before the market is read, so invalid input is
+    // rejected the same way whether the market is empty or full.
     if (topK <= 0) {
-        return ValidationResult::fail(ValidationErrorCode::NonPositiveQuantity, "topK",
+        return ValidationResult::fail(ValidationErrorCode::InvalidCount, "topK",
                                       "topK must be greater than zero");
     }
-    ValidationResult check = InputValidation::validatePositiveID("vehicleCapacity", vehicleCapacity);
+    ValidationResult check = InputValidation::validateQuantity(quantity);
     if (!check.valid) return check;
-    if (market_ == nullptr) {
-        return ValidationResult::fail(ValidationErrorCode::NotConnected, "market",
-                                      "marketplace is not connected");
+    check = InputValidation::validateResourceName(resourceName);
+    if (!check.valid) return check;
+    // A vehicle capacity is a weight limit, not a shipment ID, so it gets its own field and code.
+    if (vehicleCapacity <= 0) {
+        return ValidationResult::fail(ValidationErrorCode::NonPositiveQuantity, "vehicleCapacity",
+                                      "vehicleCapacity must be greater than zero");
+    }
+    if (market_ == nullptr || routes_ == nullptr || inventory_ == nullptr) {
+        return ValidationResult::fail(ValidationErrorCode::NotConnected, "optimizer",
+                                      "trade optimizer dependencies are not connected");
+    }
+    if (inventory_->findResource(resourceName) == nullptr) {
+        return ValidationResult::fail(ValidationErrorCode::UnknownResource, "resourceName",
+                                      "resource '" + resourceName + "' is not registered");
     }
 
     DoublyLinkedList<MarketQuote> quotes = market_->quotesForResource(resourceName);

@@ -2,7 +2,10 @@
 // economics, custom data structures, trade optimization, persistence and the
 // console application. Self-contained (no GoogleTest) so it runs on a clean checkout.
 
+#include <algorithm>
 #include <chrono>
+#include <random>
+#include <stdexcept>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -732,7 +735,7 @@ TEST(TradeOptimizer_RanksByExpectedNetProfitWithFilters) {
     CHECK(none.empty());
 
     CHECK_FAILS(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, 0, none),
-                ValidationErrorCode::NonPositiveQuantity, "topK");
+                ValidationErrorCode::InvalidCount, "topK");
 }
 
 // ============================================================================
@@ -1218,6 +1221,186 @@ TEST(Application_RejectsPlanetsFileWithBadIdsAndRunsBeforeInit) {
 }
 
 }  // namespace
+
+// ============================================================================
+// Review fixes: copy safety, const traversal, argument validation, heap order
+// ============================================================================
+
+// Counts live instances and can be told to throw on a copy.
+// gTrackedCopiesLeft == -1 means never throw; otherwise the copy that finds 0 throws.
+int gTrackedLive = 0;
+int gTrackedCopiesLeft = -1;
+
+struct TrackedValue {
+    int value;
+    explicit TrackedValue(int v) : value(v) { ++gTrackedLive; }
+    TrackedValue(const TrackedValue& other) : value(other.value) {
+        if (gTrackedCopiesLeft == 0) throw std::runtime_error("copy failed");
+        if (gTrackedCopiesLeft > 0) --gTrackedCopiesLeft;
+        ++gTrackedLive;
+    }
+    TrackedValue& operator=(const TrackedValue& other) = default;
+    ~TrackedValue() { --gTrackedLive; }
+};
+
+TEST(DoublyLinkedList_CopyConstructorIsExceptionSafe) {
+    DoublyLinkedList<TrackedValue> source;
+    for (int i = 0; i < 5; ++i) source.pushBack(TrackedValue(i));
+    const int liveBefore = gTrackedLive;
+
+    gTrackedCopiesLeft = 3;  // the first three elements copy, the fourth throws
+    bool threw = false;
+    try {
+        DoublyLinkedList<TrackedValue> copy(source);
+        (void)copy;
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    gTrackedCopiesLeft = -1;
+
+    CHECK(threw);
+    // Nodes allocated before the throw must have been released.
+    CHECK_EQ(gTrackedLive, liveBefore);
+    CHECK_EQ(source.size(), static_cast<std::size_t>(5));
+    CHECK_EQ(source.front()->value, 0);
+    CHECK_EQ(source.back()->value, 4);
+}
+
+TEST(DoublyLinkedList_ConstTraversalVisitsInOrder) {
+    DoublyLinkedList<int> list;
+    list.pushBack(1);
+    list.pushBack(2);
+    list.pushBack(3);
+    const DoublyLinkedList<int>& view = list;
+    std::vector<int> forward;
+    std::vector<int> backward;
+    view.traverseForward([&](int v) { forward.push_back(v); });
+    view.traverseBackward([&](int v) { backward.push_back(v); });
+    CHECK(forward == (std::vector<int>{1, 2, 3}));
+    CHECK(backward == (std::vector<int>{3, 2, 1}));
+
+    const DoublyLinkedList<int> empty;
+    int visits = 0;
+    empty.traverseForward([&](int) { ++visits; });
+    empty.traverseBackward([&](int) { ++visits; });
+    CHECK_EQ(visits, 0);
+}
+
+TEST(TradeOptimizer_ValidatesArgumentsBeforeReadingMarket) {
+    FakeWorld world = makeWorld();
+    FakeRoutes routes;
+    Marketplace emptyMarket(&world);  // no quotes at all
+    Inventory inventory;
+    CHECK_OK(inventory.registerResource("Iron", 5, 65));
+    TradeOptimizer optimizer(&routes, &emptyMarket, &inventory);
+    DoublyLinkedList<TradeRecommendation> out;
+
+    // Invalid arguments are reported even though no quote would ever be read.
+    CHECK_FAILS(optimizer.recommend("Iron", 0, 400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::NonPositiveQuantity, "quantity");
+    CHECK_FAILS(optimizer.recommend("Iron", -5, 400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::NonPositiveQuantity, "quantity");
+    CHECK_FAILS(optimizer.recommend("", 10, 400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::InvalidName, "resourceName");
+    CHECK_FAILS(optimizer.recommend("Gold", 10, 400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::UnknownResource, "resourceName");
+    CHECK_FAILS(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, 0, out),
+                ValidationErrorCode::InvalidCount, "topK");
+    CHECK_FAILS(optimizer.recommend("Iron", 10, 0, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::NonPositiveQuantity, "vehicleCapacity");
+    CHECK_FAILS(optimizer.recommend("Iron", 10, -400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::NonPositiveQuantity, "vehicleCapacity");
+    CHECK_FAILS(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, -1, out),
+                ValidationErrorCode::InvalidCount, "topK");
+
+    // Valid arguments against an empty market: no candidates and no error.
+    CHECK_OK(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, 3, out));
+    CHECK(out.empty());
+}
+
+TEST(TradeOptimizer_RejectsNegativeRouteCostBeforeProfit) {
+    FakeWorld world = makeWorld();
+    FakeRoutes routes;
+    routes.add(1, 4, {1, 4}, 80, 120, -5);  // corrupt route data
+    Marketplace market(&world);
+    Inventory inventory;
+    CHECK_OK(inventory.registerResource("Iron", 5, 65));
+    CHECK_OK(market.setQuote(MarketQuote{1, "Iron", 65, 0}));
+    CHECK_OK(market.setQuote(MarketQuote{4, "Iron", 0, 200}));
+    TradeOptimizer optimizer(&routes, &market, &inventory);
+
+    TradeRecommendation trade;
+    CHECK_FAILS(optimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::NegativeValue, "transportCost");
+    DoublyLinkedList<TradeRecommendation> out;
+    CHECK_FAILS(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, 5, out),
+                ValidationErrorCode::NegativeValue, "transportCost");
+
+    // Ordering: the route cost is checked before trade arithmetic. Here the revenue
+    // product would also overflow, so only an early route check reports NegativeValue.
+    Marketplace hugePrice(&world);
+    CHECK_OK(hugePrice.setQuote(MarketQuote{1, "Iron", 65, 0}));
+    CHECK_OK(hugePrice.setQuote(MarketQuote{4, "Iron", 0, 5000000000000000000LL}));
+    TradeOptimizer overflowOptimizer(&routes, &hugePrice, &inventory);
+    TradeRecommendation overflowTrade;
+    CHECK_FAILS(overflowOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel,
+                                                overflowTrade),
+                ValidationErrorCode::NegativeValue, "transportCost");
+}
+
+TEST(ProfitMaxHeap_ExtractsHighestProfitFirstWithDeterministicTies) {
+    // Explicit tie case: equal profit resolves by origin, then destination, ascending.
+    {
+        ProfitMaxHeap<TradeRecommendation, TradePrecedes> heap;
+        const int origins[] = {2, 1, 1};
+        const int destinations[] = {1, 3, 2};
+        for (int i = 0; i < 3; ++i) {
+            TradeRecommendation trade;
+            trade.expectedNetProfit = 50;
+            trade.originPlanetID = origins[i];
+            trade.destinationPlanetID = destinations[i];
+            heap.insert(trade);
+        }
+        TradeRecommendation first, second, third;
+        CHECK(heap.extractMax(first));
+        CHECK(heap.extractMax(second));
+        CHECK(heap.extractMax(third));
+        CHECK(first.originPlanetID == 1 && first.destinationPlanetID == 2);
+        CHECK(second.originPlanetID == 1 && second.destinationPlanetID == 3);
+        CHECK(third.originPlanetID == 2 && third.destinationPlanetID == 1);
+    }
+
+    // Randomised: extraction order must equal the sorted TradePrecedes order.
+    std::mt19937 rng(20270101u);
+    for (int round = 0; round < 200; ++round) {
+        const int count = 1 + static_cast<int>(rng() % 40);
+        ProfitMaxHeap<TradeRecommendation, TradePrecedes> heap;
+        std::vector<TradeRecommendation> inserted;
+        for (int i = 0; i < count; ++i) {
+            TradeRecommendation trade;
+            trade.expectedNetProfit = static_cast<long long>(rng() % 7) - 3;  // many ties
+            trade.originPlanetID = 1 + static_cast<int>(rng() % 3);
+            trade.destinationPlanetID = 1 + static_cast<int>(rng() % 3);
+            inserted.push_back(trade);
+            heap.insert(trade);
+        }
+        std::sort(inserted.begin(), inserted.end(), TradePrecedes());
+        bool matches = true;
+        for (const TradeRecommendation& expected : inserted) {
+            TradeRecommendation got;
+            if (!heap.extractMax(got) || got.expectedNetProfit != expected.expectedNetProfit ||
+                got.originPlanetID != expected.originPlanetID ||
+                got.destinationPlanetID != expected.destinationPlanetID) {
+                matches = false;
+                break;
+            }
+        }
+        TradeRecommendation extra;
+        CHECK(matches);
+        CHECK(!heap.extractMax(extra));
+    }
+}
+
 
 int main() {
     int failedTests = 0;

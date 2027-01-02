@@ -32,7 +32,8 @@ enum class ValidationErrorCode {
     Overflow,
     InvalidFormat,
     EmptyCargo,
-    InvalidRoute
+    InvalidRoute,
+    InvalidCount  // a count or limit argument (e.g. topK) is out of range
 };
 
 struct ValidationResult {

@@ -175,6 +175,138 @@ struct StoredFinancials {
     int line;
 };
 
+// File line of a stored record, or 0 when it is not in the map (defensive only).
+int storedLine(const std::vector<std::pair<int, int>>& locations, int id) {
+    for (const auto& entry : locations) {
+        if (entry.first == id) return entry.second;
+    }
+    return 0;
+}
+
+// Statuses in which a shipment is expected to hold a vehicle.
+bool isActiveShipmentLifecycle(ShipmentStatus status) {
+    return status == ShipmentStatus::Assigned || status == ShipmentStatus::Dispatched ||
+           status == ShipmentStatus::InTransit;
+}
+
+// Cross-file invariants between shipments.csv and vehicles.csv:
+//  - every vehicle's nonzero active_shipment_id names an existing shipment;
+//  - every shipment's nonzero vehicle_id names an existing vehicle;
+//  - an active shipment and its vehicle reference each other;
+//  - the vehicle status matches the shipment lifecycle (Assigned <-> Assigned,
+//    Dispatched/InTransit <-> InTransit);
+//  - a vehicle therefore serves at most one active shipment (checked from both
+//    directions, so two active shipments cannot share one vehicle).
+// Terminal shipments keep their historical vehicle reference, which may legally
+// point to a vehicle that has since been released or reassigned.
+ValidationResult validateShipmentVehicleLinks(
+    const LogisticsState& state, const std::vector<std::pair<int, int>>& vehicleLines,
+    const std::vector<std::pair<int, int>>& shipmentLines) {
+    ValidationResult failure = ValidationResult::ok();
+
+    // Pass 1: every reference must name an existing record. Each side reports
+    // the dangling reference against the file that holds it.
+    state.shipments.forEach([&](const Shipment& shipment) {
+        if (!failure.valid || shipment.vehicleID == 0) return;
+        if (state.vehicles.findVehicle(shipment.vehicleID) != nullptr) return;
+        failure = fileError(
+            FileManager::kShipmentsFile, storedLine(shipmentLines, shipment.shipmentID),
+            ValidationResult::fail(ValidationErrorCode::UnknownVehicle, "vehicleID",
+                                   "shipment S-" + std::to_string(shipment.shipmentID) +
+                                       " references vehicle V-" + std::to_string(shipment.vehicleID) +
+                                       " which does not exist"));
+    });
+    if (!failure.valid) return failure;
+
+    state.vehicles.forEach([&](const Vehicle& vehicle) {
+        if (!failure.valid || vehicle.activeShipmentID == 0) return;
+        if (state.shipments.findShipment(vehicle.activeShipmentID) != nullptr) return;
+        failure = fileError(
+            FileManager::kVehiclesFile, storedLine(vehicleLines, vehicle.vehicleID),
+            ValidationResult::fail(ValidationErrorCode::NotFound, "activeShipmentID",
+                                   "vehicle V-" + std::to_string(vehicle.vehicleID) +
+                                       " records active shipment S-" +
+                                       std::to_string(vehicle.activeShipmentID) +
+                                       " which does not exist"));
+    });
+    if (!failure.valid) return failure;
+
+    // Pass 2: references, statuses and lifecycles must agree in both directions.
+    state.vehicles.forEach([&](const Vehicle& vehicle) {
+        if (!failure.valid || vehicle.activeShipmentID == 0) return;
+        const int vehicleLine = storedLine(vehicleLines, vehicle.vehicleID);
+        const std::string vehicleTag = "vehicle V-" + std::to_string(vehicle.vehicleID);
+        const Shipment* shipment = state.shipments.findShipment(vehicle.activeShipmentID);
+        if (shipment == nullptr) return;  // unreachable after pass 1
+        if (shipment->vehicleID != vehicle.vehicleID) {
+            failure = fileError(FileManager::kVehiclesFile, vehicleLine,
+                                ValidationResult::fail(
+                                    ValidationErrorCode::PersistenceError, "activeShipmentID",
+                                    vehicleTag + " records active shipment S-" +
+                                        std::to_string(shipment->shipmentID) +
+                                        " but that shipment references vehicle V-" +
+                                        std::to_string(shipment->vehicleID)));
+            return;
+        }
+        if (!isActiveShipmentLifecycle(shipment->status)) {
+            failure = fileError(
+                FileManager::kVehiclesFile, vehicleLine,
+                ValidationResult::fail(ValidationErrorCode::InvalidStatus, "activeShipmentID",
+                                       vehicleTag + " is " +
+                                           FileManager::vehicleStatusToken(vehicle.status) +
+                                           " but shipment S-" +
+                                           std::to_string(shipment->shipmentID) + " is " +
+                                           FileManager::shipmentStatusToken(shipment->status)));
+        }
+    });
+    if (!failure.valid) return failure;
+
+    state.shipments.forEach([&](const Shipment& shipment) {
+        if (!failure.valid) return;
+        const int shipmentLine = storedLine(shipmentLines, shipment.shipmentID);
+        const std::string shipmentTag = "shipment S-" + std::to_string(shipment.shipmentID);
+        if (shipment.vehicleID == 0) {
+            if (isActiveShipmentLifecycle(shipment.status)) {
+                failure = fileError(
+                    FileManager::kShipmentsFile, shipmentLine,
+                    ValidationResult::fail(
+                        ValidationErrorCode::InvalidStatus, "vehicleID",
+                        shipmentTag + " is " +
+                            FileManager::shipmentStatusToken(shipment.status) +
+                            " but has no vehicle reference"));
+            }
+            return;
+        }
+        const Vehicle* vehicle = state.vehicles.findVehicle(shipment.vehicleID);
+        if (vehicle == nullptr) return;  // unreachable after pass 1
+        if (!isActiveShipmentLifecycle(shipment.status)) return;  // history reference only
+        const std::string vehicleTag = "vehicle V-" + std::to_string(vehicle->vehicleID);
+        if (vehicle->activeShipmentID != shipment.shipmentID) {
+            failure = fileError(FileManager::kShipmentsFile, shipmentLine,
+                                ValidationResult::fail(
+                                    ValidationErrorCode::PersistenceError, "vehicleID",
+                                    shipmentTag + " is " +
+                                        FileManager::shipmentStatusToken(shipment.status) +
+                                        " but " + vehicleTag + " records active shipment S-" +
+                                        std::to_string(vehicle->activeShipmentID)));
+            return;
+        }
+        const VehicleStatus expected = shipment.status == ShipmentStatus::Assigned
+                                           ? VehicleStatus::Assigned
+                                           : VehicleStatus::InTransit;
+        if (vehicle->status != expected) {
+            failure = fileError(
+                FileManager::kShipmentsFile, shipmentLine,
+                ValidationResult::fail(ValidationErrorCode::InvalidStatus, "status",
+                                       shipmentTag + " is " +
+                                           FileManager::shipmentStatusToken(shipment.status) +
+                                           " but " + vehicleTag + " is " +
+                                           FileManager::vehicleStatusToken(vehicle->status)));
+        }
+    });
+    return failure;
+}
+
 // Sorted-insert helper so serialization does not depend on hash-table layout.
 template <typename T, typename Less>
 void insertSorted(DoublyLinkedList<T>& list, const T& value, Less less) {
@@ -410,6 +542,8 @@ ValidationResult FileManager::loadState(const std::string& directory, const IWor
 
     // Vehicles
     std::vector<std::pair<int, std::vector<std::string>>> rows;
+    std::vector<std::pair<int, int>> vehicleLines;   // vehicle ID -> line in vehicles.csv
+    std::vector<std::pair<int, int>> shipmentLines;  // shipment ID -> line in shipments.csv
     ValidationResult result = readCsv(dir / kVehiclesFile, kVehiclesHeader, rows);
     if (!result.valid) return result;
     for (const auto& row : rows) {
@@ -430,6 +564,7 @@ ValidationResult FileManager::loadState(const std::string& directory, const IWor
         vehicle.status = status;
         result = loaded.vehicles.restoreVehicle(vehicle);
         if (!result.valid) return fileError(name, row.first, result);
+        vehicleLines.push_back({vehicle.vehicleID, row.first});
     }
 
     // Resources
@@ -514,6 +649,7 @@ ValidationResult FileManager::loadState(const std::string& directory, const IWor
         shipment.expectedNetProfit = expected;
         result = loaded.shipments.restoreShipment(shipment);
         if (!result.valid) return fileError(name, row.first, result);
+        shipmentLines.push_back({shipment.shipmentID, row.first});
         storedFinancials.push_back(StoredFinancials{shipment.shipmentID, purchase, revenue, name, row.first});
     }
 
@@ -575,9 +711,23 @@ ValidationResult FileManager::loadState(const std::string& directory, const IWor
             !(result = parseIntField(row.second[4], transaction.timestampMinutes)).valid) {
             return fileError(name, row.first, result);
         }
+        if (loaded.shipments.findShipment(transaction.shipmentID) == nullptr) {
+            return fileError(name, row.first,
+                             ValidationResult::fail(
+                                 ValidationErrorCode::NotFound, "shipmentID",
+                                 "transaction T-" + std::to_string(transaction.transactionID) +
+                                     " references shipment S-" +
+                                     std::to_string(transaction.shipmentID) +
+                                     " which does not exist"));
+        }
         result = loaded.ledger.restore(transaction);
         if (!result.valid) return fileError(name, row.first, result);
     }
+
+    // Cross-file invariant: shipment vehicle references, vehicle active-shipment
+    // references, vehicle status and shipment lifecycle must all agree.
+    result = validateShipmentVehicleLinks(loaded, vehicleLines, shipmentLines);
+    if (!result.valid) return result;
 
     // Cross-file invariant: reserved stock must equal cargo of shipments that still hold it
     // (every status from Created through Arrived; Delivered and Cancelled hold nothing).

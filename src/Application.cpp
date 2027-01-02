@@ -283,9 +283,10 @@ bool Application::dispatchCommand(const std::vector<std::string>& words, std::os
         return result.valid;
     }
     if (command == "dispatch" && argc == 2) {
+        int dispatchTimeMinutes = 0;
         result = parseShipmentArg(words[1], id);
-        if (result.valid) result = parseLongArg(words[2], "dispatchTimeMinutes", n1);
-        if (result.valid) result = service_.dispatchShipment(id, static_cast<int>(n1));
+        if (result.valid) result = parseIntArg(words[2], "dispatchTimeMinutes", dispatchTimeMinutes);
+        if (result.valid) result = service_.dispatchShipment(id, dispatchTimeMinutes);
         report(out, result, "shipment dispatched");
         return result.valid;
     }
@@ -296,9 +297,10 @@ bool Application::dispatchCommand(const std::vector<std::string>& words, std::os
         return result.valid;
     }
     if (command == "arrive" && argc == 2) {
+        int arrivalTimeMinutes = 0;
         result = parseShipmentArg(words[1], id);
-        if (result.valid) result = parseLongArg(words[2], "arrivalTimeMinutes", n1);
-        if (result.valid) result = service_.markArrived(id, static_cast<int>(n1));
+        if (result.valid) result = parseIntArg(words[2], "arrivalTimeMinutes", arrivalTimeMinutes);
+        if (result.valid) result = service_.markArrived(id, arrivalTimeMinutes);
         report(out, result, "shipment arrived; vehicle released");
         return result.valid;
     }
@@ -322,11 +324,12 @@ bool Application::dispatchCommand(const std::vector<std::string>& words, std::os
     }
     if (command == "reroute" && (argc == 3 || argc == 4)) {
         OptimizationMode mode = OptimizationMode::MinimumFuel;
+        int rerouteTimeMinutes = 0;
         result = parseShipmentArg(words[1], id);
         if (result.valid) result = parseIntArg(words[2], "currentPlanetID", id2);
-        if (result.valid) result = parseLongArg(words[3], "timeMinutes", n1);
+        if (result.valid) result = parseIntArg(words[3], "timeMinutes", rerouteTimeMinutes);
         if (result.valid && argc == 4) result = parseModeToken(words[4], mode);
-        if (result.valid) result = service_.rerouteShipment(id, id2, mode, static_cast<int>(n1));
+        if (result.valid) result = service_.rerouteShipment(id, id2, mode, rerouteTimeMinutes);
         report(out, result, "shipment rerouted");
         return result.valid;
     }

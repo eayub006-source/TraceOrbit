@@ -11,6 +11,14 @@
 //   additionalRouteExpense = newActualRouteCost − previousPlannedRouteCost
 //
 // All monetary inputs are validated as non-negative and all sums are overflow-checked.
+// Exception: `otherExpenses` in netProfit/summarize is the accumulated reroute
+// delta (actualRouteCost - planned transportCost). It may be negative when a
+// reroute is cheaper than the route it replaces (a genuine saving), but it is
+// bounded below by -transportCost so the effective transport expense
+// (transportCost + otherExpenses, i.e. the current actual route cost) is
+// never negative. Purchase cost, selling revenue and transport cost themselves
+// must always be non-negative; an otherExpenses value below -transportCost
+// would imply a negative effective transport cost and is rejected.
 
 #include "data_structures/DoublyLinkedList.h"
 #include "logistics/ValidationResult.h"

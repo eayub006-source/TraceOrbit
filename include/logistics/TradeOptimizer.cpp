@@ -3,6 +3,7 @@
 #include "logistics/Economics.h"
 #include "logistics/InputValidation.h"
 #include "logistics/ProfitMaxHeap.h"
+#include "logistics/RouteContract.h"
 
 bool TradePrecedes::operator()(const TradeRecommendation& a, const TradeRecommendation& b) const {
     if (a.expectedNetProfit != b.expectedNetProfit) return a.expectedNetProfit > b.expectedNetProfit;
@@ -48,13 +49,10 @@ ValidationResult TradeOptimizer::evaluateTrade(int originPlanetID, int destinati
     }
 
     RouteResult route = routes_->findRoute(originPlanetID, destinationPlanetID, mode);
-    if (!route.reachable) {
-        return ValidationResult::fail(ValidationErrorCode::RouteUnavailable, "route",
-                                      "no route from planet " + std::to_string(originPlanetID) +
-                                          " to planet " + std::to_string(destinationPlanetID));
-    }
-    // A route's cost must be non-negative before any profit is derived from it.
-    check = InputValidation::validateNonNegative("transportCost", route.totalCost);
+    // The full routing contract is checked (reachable, path length/endpoints,
+    // non-negative fuel and cost, time in int range) before profit is derived.
+    check = RouteContract::validate(route, originPlanetID, destinationPlanetID, "originPlanetID",
+                                    "destinationPlanetID", "transportCost");
     if (!check.valid) return check;
 
     TradeRecommendation trade;

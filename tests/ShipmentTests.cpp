@@ -2,7 +2,11 @@
 // economics, custom data structures, trade optimization, persistence and the
 // console application. Self-contained (no GoogleTest) so it runs on a clean checkout.
 
+#include <algorithm>
 #include <chrono>
+#include <climits>
+#include <random>
+#include <stdexcept>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -533,7 +537,12 @@ TEST(Economics_InvalidFinancialInputsAreRejected) {
     CHECK_FAILS(Economics::netProfit(-1, 0, 0, 0, out), ValidationErrorCode::NegativeValue, "sellingRevenue");
     CHECK_FAILS(Economics::netProfit(10, -1, 0, 0, out), ValidationErrorCode::NegativeValue, "purchaseCost");
     CHECK_FAILS(Economics::netProfit(10, 1, -1, 0, out), ValidationErrorCode::NegativeValue, "transportCost");
-    CHECK_FAILS(Economics::netProfit(10, 1, 1, -1, out), ValidationErrorCode::NegativeValue, "otherExpenses");
+    // Negative otherExpenses is a legitimate reroute saving, but only up to the
+    // planned transport cost: the effective transport expense cannot go negative.
+    CHECK_FAILS(Economics::netProfit(10, 1, 1, -2, out), ValidationErrorCode::NegativeValue, "otherExpenses");
+    long long savingNet = 0;
+    CHECK_OK(Economics::netProfit(10, 1, 5, -2, savingNet));
+    CHECK_EQ(savingNet, 6LL);  // 10 - 1 - (5 - 2)
     CHECK_FAILS(Economics::grossProfit(-5, 0, out), ValidationErrorCode::NegativeValue, "sellingRevenue");
     CHECK_FAILS(Economics::transportationCost(-1, 1, 0, out), ValidationErrorCode::NegativeValue, "fuelUnits");
     CHECK_FAILS(Economics::transportationCost(1, -1, 0, out), ValidationErrorCode::NegativeValue, "fuelPricePerUnit");
@@ -732,7 +741,7 @@ TEST(TradeOptimizer_RanksByExpectedNetProfitWithFilters) {
     CHECK(none.empty());
 
     CHECK_FAILS(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, 0, none),
-                ValidationErrorCode::NonPositiveQuantity, "topK");
+                ValidationErrorCode::InvalidCount, "topK");
 }
 
 // ============================================================================
@@ -1050,6 +1059,12 @@ TEST(FileManager_RoundTripIsExact) {
 TEST(FileManager_DescriptionsWithCommasAndQuotesSurviveRoundTrip) {
     FakeWorld world = makeWorld();
     LogisticsState state(&world);
+    // Transactions must reference an existing shipment (cross-file invariant).
+    Shipment s101;
+    s101.shipmentID = 101;
+    s101.sourceID = 1;
+    s101.destinationID = 4;
+    CHECK_OK(state.shipments.createShipment(s101));
     int id = 0;
     CHECK_OK(state.ledger.record(TransactionType::OtherExpense, 101, 7, 12,
                                  "fee, \"priority\" handling", id));
@@ -1218,6 +1233,816 @@ TEST(Application_RejectsPlanetsFileWithBadIdsAndRunsBeforeInit) {
 }
 
 }  // namespace
+
+// ============================================================================
+// Review fixes: copy safety, const traversal, argument validation, heap order
+// ============================================================================
+
+// Counts live instances and can be told to throw on a copy.
+// gTrackedCopiesLeft == -1 means never throw; otherwise the copy that finds 0 throws.
+int gTrackedLive = 0;
+int gTrackedCopiesLeft = -1;
+
+struct TrackedValue {
+    int value;
+    explicit TrackedValue(int v) : value(v) { ++gTrackedLive; }
+    TrackedValue(const TrackedValue& other) : value(other.value) {
+        if (gTrackedCopiesLeft == 0) throw std::runtime_error("copy failed");
+        if (gTrackedCopiesLeft > 0) --gTrackedCopiesLeft;
+        ++gTrackedLive;
+    }
+    TrackedValue& operator=(const TrackedValue& other) = default;
+    ~TrackedValue() { --gTrackedLive; }
+};
+
+TEST(DoublyLinkedList_CopyConstructorIsExceptionSafe) {
+    DoublyLinkedList<TrackedValue> source;
+    for (int i = 0; i < 5; ++i) source.pushBack(TrackedValue(i));
+    const int liveBefore = gTrackedLive;
+
+    gTrackedCopiesLeft = 3;  // the first three elements copy, the fourth throws
+    bool threw = false;
+    try {
+        DoublyLinkedList<TrackedValue> copy(source);
+        (void)copy;
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    gTrackedCopiesLeft = -1;
+
+    CHECK(threw);
+    // Nodes allocated before the throw must have been released.
+    CHECK_EQ(gTrackedLive, liveBefore);
+    CHECK_EQ(source.size(), static_cast<std::size_t>(5));
+    CHECK_EQ(source.front()->value, 0);
+    CHECK_EQ(source.back()->value, 4);
+}
+
+TEST(DoublyLinkedList_ConstTraversalVisitsInOrder) {
+    DoublyLinkedList<int> list;
+    list.pushBack(1);
+    list.pushBack(2);
+    list.pushBack(3);
+    const DoublyLinkedList<int>& view = list;
+    std::vector<int> forward;
+    std::vector<int> backward;
+    view.traverseForward([&](int v) { forward.push_back(v); });
+    view.traverseBackward([&](int v) { backward.push_back(v); });
+    CHECK(forward == (std::vector<int>{1, 2, 3}));
+    CHECK(backward == (std::vector<int>{3, 2, 1}));
+
+    const DoublyLinkedList<int> empty;
+    int visits = 0;
+    empty.traverseForward([&](int) { ++visits; });
+    empty.traverseBackward([&](int) { ++visits; });
+    CHECK_EQ(visits, 0);
+}
+
+TEST(TradeOptimizer_ValidatesArgumentsBeforeReadingMarket) {
+    FakeWorld world = makeWorld();
+    FakeRoutes routes;
+    Marketplace emptyMarket(&world);  // no quotes at all
+    Inventory inventory;
+    CHECK_OK(inventory.registerResource("Iron", 5, 65));
+    TradeOptimizer optimizer(&routes, &emptyMarket, &inventory);
+    DoublyLinkedList<TradeRecommendation> out;
+
+    // Invalid arguments are reported even though no quote would ever be read.
+    CHECK_FAILS(optimizer.recommend("Iron", 0, 400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::NonPositiveQuantity, "quantity");
+    CHECK_FAILS(optimizer.recommend("Iron", -5, 400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::NonPositiveQuantity, "quantity");
+    CHECK_FAILS(optimizer.recommend("", 10, 400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::InvalidName, "resourceName");
+    CHECK_FAILS(optimizer.recommend("Gold", 10, 400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::UnknownResource, "resourceName");
+    CHECK_FAILS(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, 0, out),
+                ValidationErrorCode::InvalidCount, "topK");
+    CHECK_FAILS(optimizer.recommend("Iron", 10, 0, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::NonPositiveQuantity, "vehicleCapacity");
+    CHECK_FAILS(optimizer.recommend("Iron", 10, -400, OptimizationMode::MinimumFuel, 3, out),
+                ValidationErrorCode::NonPositiveQuantity, "vehicleCapacity");
+    CHECK_FAILS(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, -1, out),
+                ValidationErrorCode::InvalidCount, "topK");
+
+    // Valid arguments against an empty market: no candidates and no error.
+    CHECK_OK(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, 3, out));
+    CHECK(out.empty());
+}
+
+TEST(TradeOptimizer_RejectsNegativeRouteCostBeforeProfit) {
+    FakeWorld world = makeWorld();
+    FakeRoutes routes;
+    routes.add(1, 4, {1, 4}, 80, 120, -5);  // corrupt route data
+    Marketplace market(&world);
+    Inventory inventory;
+    CHECK_OK(inventory.registerResource("Iron", 5, 65));
+    CHECK_OK(market.setQuote(MarketQuote{1, "Iron", 65, 0}));
+    CHECK_OK(market.setQuote(MarketQuote{4, "Iron", 0, 200}));
+    TradeOptimizer optimizer(&routes, &market, &inventory);
+
+    TradeRecommendation trade;
+    CHECK_FAILS(optimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::NegativeValue, "transportCost");
+    DoublyLinkedList<TradeRecommendation> out;
+    CHECK_FAILS(optimizer.recommend("Iron", 10, 400, OptimizationMode::MinimumFuel, 5, out),
+                ValidationErrorCode::NegativeValue, "transportCost");
+
+    // Ordering: the route cost is checked before trade arithmetic. Here the revenue
+    // product would also overflow, so only an early route check reports NegativeValue.
+    Marketplace hugePrice(&world);
+    CHECK_OK(hugePrice.setQuote(MarketQuote{1, "Iron", 65, 0}));
+    CHECK_OK(hugePrice.setQuote(MarketQuote{4, "Iron", 0, 5000000000000000000LL}));
+    TradeOptimizer overflowOptimizer(&routes, &hugePrice, &inventory);
+    TradeRecommendation overflowTrade;
+    CHECK_FAILS(overflowOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel,
+                                                overflowTrade),
+                ValidationErrorCode::NegativeValue, "transportCost");
+}
+
+TEST(ProfitMaxHeap_ExtractsHighestProfitFirstWithDeterministicTies) {
+    // Explicit tie case: equal profit resolves by origin, then destination, ascending.
+    {
+        ProfitMaxHeap<TradeRecommendation, TradePrecedes> heap;
+        const int origins[] = {2, 1, 1};
+        const int destinations[] = {1, 3, 2};
+        for (int i = 0; i < 3; ++i) {
+            TradeRecommendation trade;
+            trade.expectedNetProfit = 50;
+            trade.originPlanetID = origins[i];
+            trade.destinationPlanetID = destinations[i];
+            heap.insert(trade);
+        }
+        TradeRecommendation first, second, third;
+        CHECK(heap.extractMax(first));
+        CHECK(heap.extractMax(second));
+        CHECK(heap.extractMax(third));
+        CHECK(first.originPlanetID == 1 && first.destinationPlanetID == 2);
+        CHECK(second.originPlanetID == 1 && second.destinationPlanetID == 3);
+        CHECK(third.originPlanetID == 2 && third.destinationPlanetID == 1);
+    }
+
+    // Randomised: extraction order must equal the sorted TradePrecedes order.
+    std::mt19937 rng(20270101u);
+    for (int round = 0; round < 200; ++round) {
+        const int count = 1 + static_cast<int>(rng() % 40);
+        ProfitMaxHeap<TradeRecommendation, TradePrecedes> heap;
+        std::vector<TradeRecommendation> inserted;
+        for (int i = 0; i < count; ++i) {
+            TradeRecommendation trade;
+            trade.expectedNetProfit = static_cast<long long>(rng() % 7) - 3;  // many ties
+            trade.originPlanetID = 1 + static_cast<int>(rng() % 3);
+            trade.destinationPlanetID = 1 + static_cast<int>(rng() % 3);
+            inserted.push_back(trade);
+            heap.insert(trade);
+        }
+        std::sort(inserted.begin(), inserted.end(), TradePrecedes());
+        bool matches = true;
+        for (const TradeRecommendation& expected : inserted) {
+            TradeRecommendation got;
+            if (!heap.extractMax(got) || got.expectedNetProfit != expected.expectedNetProfit ||
+                got.originPlanetID != expected.originPlanetID ||
+                got.destinationPlanetID != expected.destinationPlanetID) {
+                matches = false;
+                break;
+            }
+        }
+        TradeRecommendation extra;
+        CHECK(matches);
+        CHECK(!heap.extractMax(extra));
+    }
+}
+
+
+// ============================================================================
+// Review round 2: reroute economics, reroute overflow, cross-file consistency,
+// console integer parsing and ledger integer limits.
+// ============================================================================
+
+// Scenario with three routes out of Moon(2) to Mars(4) so a cheaper reroute can
+// be exercised: planned Earth->Mars costs 200, the first reroute (Moon->Mars)
+// costs 350 (+150), a cheaper route from planet 3 costs 120, and a further one
+// from planet 2 costs 500.
+struct RerouteScenario {
+    FakeWorld world = makeWorld();
+    FakeRoutes routes;
+    LogisticsService service{&routes, &world, nullptr};
+
+    RerouteScenario() {
+        routes.add(1, 4, {1, 4}, 80, 120, 200);  // planned: 200
+        routes.add(2, 4, {2, 5, 4}, 60, 100, 350);  // Moon -> Mars: +150 vs planned
+        routes.add(3, 4, {3, 4}, 20, 30, 120);     // cheaper route: -230 vs 350
+        routes.add(5, 4, {5, 4}, 90, 90, 500);     // expensive route
+        CHECK_OK(service.registerResource("Iron", 5, 65));
+        CHECK_OK(service.stockResource("Iron", 100));
+        Vehicle v5;
+        v5.vehicleID = 5;
+        v5.capacity = 400;
+        v5.fuelUnits = 500;
+        CHECK_OK(service.addVehicle(v5));
+        CHECK_OK(service.setMarketQuote(MarketQuote{1, "Iron", 65, 0}));
+        CHECK_OK(service.setMarketQuote(MarketQuote{4, "Iron", 0, 200}));
+    }
+
+    void dispatched101() {
+        CHECK_OK(service.createShipment(101, 1, 4, cargoOf({{"Iron", 10}}), OptimizationMode::MinimumFuel));
+        CHECK_OK(service.assignVehicle(101, 5));
+        CHECK_OK(service.dispatchShipment(101, 0));
+        CHECK_OK(service.markInTransit(101));
+    }
+};
+
+TEST(Reroute_MoreExpensiveAndCheaperKeepFinancialInvariants) {
+    RerouteScenario fx;
+    fx.dispatched101();
+    const Shipment* shipment = fx.service.state().shipments.findShipment(101);
+    CHECK_EQ(shipment->transportCost, 200LL);   // planned cost is immutable
+    CHECK_EQ(shipment->netProfit, 1150LL);      // PRD expected net profit
+
+    // More expensive reroute: 200 -> 350 adds +150; PRD post-reroute net = 1000.
+    CHECK_OK(fx.service.rerouteShipment(101, 2, OptimizationMode::MinimumFuel, 60));
+    shipment = fx.service.state().shipments.findShipment(101);
+    CHECK_EQ(shipment->actualRouteCost, 350LL);
+    CHECK_EQ(shipment->otherExpenses, 150LL);
+    CHECK_EQ(shipment->transportCost, 200LL);   // historical planned cost unchanged
+    CHECK_EQ(shipment->netProfit, 1000LL);      // 2000 - 650 - 200 - 150
+    CHECK_EQ(shipment->expectedNetProfit, 1150LL);
+    CHECK_EQ(fx.service.state().ledger.totalByType(TransactionType::RerouteExpense), 150LL);
+
+    // Cheaper reroute against the route in use: 350 -> 120 is a 230 saving.
+    CHECK_OK(fx.service.rerouteShipment(101, 3, OptimizationMode::MinimumFuel, 120));
+    shipment = fx.service.state().shipments.findShipment(101);
+    CHECK_EQ(shipment->actualRouteCost, 120LL);
+    CHECK_EQ(shipment->otherExpenses, -80LL);   // 150 - 230: legitimate saving
+    CHECK_EQ(shipment->transportCost, 200LL);
+    CHECK_EQ(shipment->netProfit, 1230LL);      // 2000 - 650 - 200 - (-80)
+    CHECK_EQ(shipment->netProfit, shipment->sellingRevenue - shipment->purchaseCost -
+                                      shipment->transportCost - shipment->otherExpenses);
+    CHECK_EQ(fx.service.state().ledger.totalByType(TransactionType::RerouteExpense), -80LL);
+
+    // Repeated reroutes measure against the immediately preceding actual cost:
+    // 120 -> 500 adds +380, so the accumulated delta returns to +300.
+    CHECK_OK(fx.service.rerouteShipment(101, 5, OptimizationMode::MinimumFuel, 180));
+    shipment = fx.service.state().shipments.findShipment(101);
+    CHECK_EQ(shipment->actualRouteCost, 500LL);
+    CHECK_EQ(shipment->otherExpenses, 300LL);   // -80 + 380
+    CHECK_EQ(shipment->netProfit, 850LL);
+    CHECK_EQ(fx.service.state().ledger.totalByType(TransactionType::RerouteExpense), 300LL);
+    CHECK_EQ(fx.service.state().ledger.size(), static_cast<std::size_t>(5));  // 2 dispatch + 3 reroutes
+
+    // The accumulation is exactly reversed by an equal-cost reroute.
+    CHECK_OK(fx.service.rerouteShipment(101, 3, OptimizationMode::MinimumFuel, 200));
+    shipment = fx.service.state().shipments.findShipment(101);
+    CHECK_EQ(shipment->otherExpenses, -80LL);   // 300 - 380
+    CHECK_EQ(shipment->netProfit, 1230LL);
+}
+
+TEST(Economics_NegativeOtherExpensesIsRerouteSavingWithinBounds) {
+    // Saving is allowed while the effective transport expense stays >= 0.
+    long long net = 0;
+    CHECK_OK(Economics::netProfit(2000, 650, 200, -80, net));
+    CHECK_EQ(net, 1230LL);
+    CHECK_OK(Economics::netProfit(2000, 650, 200, 150, net));
+    CHECK_EQ(net, 1000LL);
+
+    DoublyLinkedList<CargoItem> cargo;
+    CargoItem iron;
+    iron.resourceName = "Iron";
+    iron.quantity = 10;
+    iron.unitWeight = 5;
+    iron.bookUnitCost = 65;
+    iron.marketUnitValue = 200;
+    cargo.pushBack(iron);
+
+    FinancialSummary summary;
+    CHECK_OK(Economics::summarize(cargo, 200, -80, summary));
+    CHECK_EQ(summary.otherExpenses, -80LL);
+    CHECK_EQ(summary.netProfit, 1230LL);
+
+    // A saving larger than the planned transport cost implies a negative
+    // effective transport expense and is still rejected.
+    CHECK_FAILS(Economics::summarize(cargo, 200, -201, summary),
+                ValidationErrorCode::NegativeValue, "otherExpenses");
+    CHECK_FAILS(Economics::netProfit(10, 1, 5, -6, net), ValidationErrorCode::NegativeValue,
+                "otherExpenses");
+    // An unrelated negative purchase/revenue/transport cost is still rejected.
+    CHECK_FAILS(Economics::netProfit(10, -1, 5, -2, net), ValidationErrorCode::NegativeValue,
+                "purchaseCost");
+    CHECK_FAILS(Economics::netProfit(10, 1, -5, 0, net), ValidationErrorCode::NegativeValue,
+                "transportCost");
+}
+
+TEST(Reroute_RejectsNegativeExcessiveAndOverflowingTimesAtomically) {
+    RerouteScenario fx;
+    fx.dispatched101();
+    const std::string beforeReroute = FileManager::serializeState(fx.service.state());
+
+    // Negative route time.
+    CHECK_FAILS(fx.service.rerouteShipment(101, 2, OptimizationMode::MinimumFuel, -1),
+                ValidationErrorCode::InvalidTime, "timeMinutes");
+    CHECK_EQ(FileManager::serializeState(fx.service.state()), beforeReroute);
+    CHECK_EQ(fx.service.state().shipments.findShipment(101)->otherExpenses, 0LL);
+    CHECK_EQ(fx.service.state().ledger.size(), static_cast<std::size_t>(2));
+
+    // Route time beyond the supported int range is rejected before the cast.
+    CHECK_FAILS(fx.service.rerouteShipment(101, 2, OptimizationMode::MinimumFuel, 2147483647),
+                ValidationErrorCode::InvalidTime, "expectedArrivalTimeMinutes");
+    CHECK_EQ(FileManager::serializeState(fx.service.state()), beforeReroute);
+
+    // Near-INT_MAX overflow in the addition (planets include a huge route time).
+    FakeWorld world = makeWorld();
+    FakeRoutes huge;
+    huge.add(1, 4, {1, 4}, 80, 2147483000LL, 200);   // planned travel fits in int
+    huge.add(2, 4, {2, 4}, 10, 1000LL, 250);
+    LogisticsService service(&huge, &world, nullptr);
+    CHECK_OK(service.registerResource("Iron", 5, 65));
+    CHECK_OK(service.stockResource("Iron", 100));
+    Vehicle v5;
+    v5.vehicleID = 5;
+    v5.capacity = 400;
+    v5.fuelUnits = 500;
+    CHECK_OK(service.addVehicle(v5));
+    CHECK_OK(service.setMarketQuote(MarketQuote{1, "Iron", 65, 0}));
+    CHECK_OK(service.setMarketQuote(MarketQuote{4, "Iron", 0, 200}));
+    CHECK_OK(service.createShipment(101, 1, 4, cargoOf({{"Iron", 10}}), OptimizationMode::MinimumFuel));
+    CHECK_OK(service.assignVehicle(101, 5));
+    CHECK_OK(service.dispatchShipment(101, 0));
+    const std::string hugeBeforeUnmarkInTransit = FileManager::serializeState(service.state());
+    CHECK_OK(service.markInTransit(101));
+    const std::string hugeBefore = FileManager::serializeState(service.state());
+    // 2147483647 + 250 overflows int; the checked long long sum is 2147483897.
+    CHECK_FAILS(service.rerouteShipment(101, 2, OptimizationMode::MinimumFuel, INT_MAX),
+                ValidationErrorCode::InvalidTime, "expectedArrivalTimeMinutes");
+    CHECK_EQ(FileManager::serializeState(service.state()), hugeBefore);
+    // Undo once goes back exactly one successful command (markInTransit), so the
+    // failed reroutes pushed no history entries and cannot be undone.
+    CHECK_OK(service.undo());
+    CHECK_EQ(service.state().shipments.findShipment(101)->status, ShipmentStatus::Dispatched);
+    CHECK_EQ(FileManager::serializeState(service.state()), hugeBeforeUnmarkInTransit);
+    CHECK(service.canRedo());
+
+    // A route whose time cannot fit in int is rejected by the contract.
+    FakeRoutes badTime;
+    badTime.add(1, 4, {1, 4}, 80, 2147483648LL, 200);
+    LogisticsService badService(&badTime, &world, nullptr);
+    CHECK_OK(badService.registerResource("Iron", 5, 65));
+    CHECK_OK(badService.stockResource("Iron", 100));
+    CHECK_OK(badService.addVehicle(v5));
+    CHECK_OK(badService.setMarketQuote(MarketQuote{4, "Iron", 0, 200}));
+    CHECK_FAILS(badService.createShipment(101, 1, 4, cargoOf({{"Iron", 10}}),
+                                          OptimizationMode::MinimumFuel),
+                ValidationErrorCode::InvalidTime, "totalTimeMinutes");
+
+    // A negative route cost is rejected by the same contract.
+    FakeRoutes badCost;
+    badCost.add(1, 4, {1, 4}, 80, 120, -1);
+    LogisticsService costService(&badCost, &world, nullptr);
+    CHECK_OK(costService.registerResource("Iron", 5, 65));
+    CHECK_OK(costService.stockResource("Iron", 100));
+    CHECK_OK(costService.addVehicle(v5));
+    CHECK_OK(costService.setMarketQuote(MarketQuote{4, "Iron", 0, 200}));
+    CHECK_FAILS(costService.createShipment(101, 1, 4, cargoOf({{"Iron", 10}}),
+                                           OptimizationMode::MinimumFuel),
+                ValidationErrorCode::NegativeValue, "totalCost");
+}
+
+namespace {
+
+// Route provider that returns a canned (possibly corrupt) RouteResult.
+class CannedRoutes : public IRouteProvider {
+public:
+    explicit CannedRoutes(const RouteResult& result) : result_(result) {}
+    RouteResult findRoute(int, int, OptimizationMode) const override { return result_; }
+
+private:
+    RouteResult result_;
+};
+
+RouteResult reachableRoute(int source, int destination) {
+    RouteResult route{};
+    route.reachable = true;
+    route.path[0] = source;
+    route.path[1] = destination;
+    route.pathLength = 2;
+    route.totalFuel = 80;
+    route.totalTimeMinutes = 120;
+    route.totalCost = 200;
+    route.networkVersion = 1;
+    return route;
+}
+
+}  // namespace
+
+TEST(TradeOptimizer_ValidatesWholeRouteContract) {
+    FakeWorld world = makeWorld();
+    Marketplace market(&world);
+    Inventory inventory;
+    CHECK_OK(inventory.registerResource("Iron", 5, 65));
+    CHECK_OK(market.setQuote(MarketQuote{1, "Iron", 65, 0}));
+    CHECK_OK(market.setQuote(MarketQuote{4, "Iron", 0, 200}));
+    TradeRecommendation trade;
+
+    // Sanity check: the canned route itself is valid and prices the PRD trade.
+    CannedRoutes good(reachableRoute(1, 4));
+    TradeOptimizer goodOptimizer(&good, &market, &inventory);
+    CHECK_OK(goodOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade));
+    CHECK_EQ(trade.expectedNetProfit, 1150LL);
+
+    // Reachability is part of the contract.
+    RouteResult unreachable = reachableRoute(1, 4);
+    unreachable.reachable = false;
+    CannedRoutes unreachableRoutes(unreachable);
+    TradeOptimizer unreachableOptimizer(&unreachableRoutes, &market, &inventory);
+    CHECK_FAILS(unreachableOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::RouteUnavailable, "route");
+
+    // Path length must be within 1..MAX_PLANETS.
+    RouteResult noPath = reachableRoute(1, 4);
+    noPath.pathLength = 0;
+    CannedRoutes zeroPath(noPath);
+    TradeOptimizer zeroPathOptimizer(&zeroPath, &market, &inventory);
+    CHECK_FAILS(zeroPathOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::InvalidRoute, "pathLength");
+
+    RouteResult tooLong = reachableRoute(1, 4);
+    tooLong.pathLength = MAX_PLANETS + 1;
+    CannedRoutes overlong(tooLong);
+    TradeOptimizer tooLongOptimizer(&overlong, &market, &inventory);
+    CHECK_FAILS(tooLongOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::InvalidRoute, "pathLength");
+
+    // Every planet on the path must be a positive ID.
+    RouteResult zeroPlanet = reachableRoute(1, 4);
+    zeroPlanet.path[1] = 0;
+    CannedRoutes zeroPlanetRoutes(zeroPlanet);
+    TradeOptimizer zeroPlanetOptimizer(&zeroPlanetRoutes, &market, &inventory);
+    CHECK_FAILS(zeroPlanetOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::InvalidRoute, "path");
+
+    // The path must join origin and destination.
+    RouteResult wrongOrigin = reachableRoute(2, 4);
+    CannedRoutes wrongOriginRoutes(wrongOrigin);
+    TradeOptimizer wrongOriginOptimizer(&wrongOriginRoutes, &market, &inventory);
+    CHECK_FAILS(wrongOriginOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::InvalidRoute, "originPlanetID");
+
+    RouteResult wrongDestination = reachableRoute(1, 2);
+    CannedRoutes wrongDestinationRoutes(wrongDestination);
+    TradeOptimizer wrongDestinationOptimizer(&wrongDestinationRoutes, &market, &inventory);
+    CHECK_FAILS(wrongDestinationOptimizer.evaluateTrade(1, 4, "Iron", 10,
+                                                        OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::InvalidRoute, "destinationPlanetID");
+
+    // Non-negative route metrics.
+    RouteResult negativeFuel = reachableRoute(1, 4);
+    negativeFuel.totalFuel = -1;
+    CannedRoutes negativeFuelRoutes(negativeFuel);
+    TradeOptimizer negativeFuelOptimizer(&negativeFuelRoutes, &market, &inventory);
+    CHECK_FAILS(negativeFuelOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::NegativeValue, "totalFuel");
+
+    RouteResult negativeTime = reachableRoute(1, 4);
+    negativeTime.totalTimeMinutes = -1;
+    CannedRoutes negativeTimeRoutes(negativeTime);
+    TradeOptimizer negativeTimeOptimizer(&negativeTimeRoutes, &market, &inventory);
+    CHECK_FAILS(negativeTimeOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::InvalidTime, "totalTimeMinutes");
+
+    RouteResult hugeTime = reachableRoute(1, 4);
+    hugeTime.totalTimeMinutes = static_cast<long long>(INT_MAX) + 1;
+    CannedRoutes hugeTimeRoutes(hugeTime);
+    TradeOptimizer hugeTimeOptimizer(&hugeTimeRoutes, &market, &inventory);
+    CHECK_FAILS(hugeTimeOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::InvalidTime, "totalTimeMinutes");
+
+    RouteResult negativeCost = reachableRoute(1, 4);
+    negativeCost.totalCost = -5;
+    CannedRoutes negativeCostRoutes(negativeCost);
+    TradeOptimizer negativeCostOptimizer(&negativeCostRoutes, &market, &inventory);
+    CHECK_FAILS(negativeCostOptimizer.evaluateTrade(1, 4, "Iron", 10, OptimizationMode::MinimumFuel, trade),
+                ValidationErrorCode::NegativeValue, "transportCost");
+}
+
+TEST(FileManager_RejectsInconsistentCrossFileReferences) {
+    FakeWorld world = makeWorld();
+
+    // Build a valid state with one vehicle serving one dispatched shipment.
+    Scenario fx;
+    CHECK_OK(fx.service.createShipment(101, 1, 4, cargoOf({{"Iron", 10}}), OptimizationMode::MinimumFuel));
+    CHECK_OK(fx.service.assignVehicle(101, 5));
+    CHECK_OK(fx.service.dispatchShipment(101, 0));
+    CHECK_OK(fx.service.markInTransit(101));
+    fs::path dir = makeTempDir("crossfile");
+    CHECK_OK(FileManager::saveState(dir.string(), fx.service.state()));
+    LogisticsState loaded(&world);
+    CHECK_OK(FileManager::loadState(dir.string(), &world, loaded));
+
+    // Read the valid files, then corrupt one relationship at a time.
+    auto readFile = [](const fs::path& path) {
+        std::ifstream in(path);
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        return buffer.str();
+    };
+    const std::string vehiclesText = readFile(dir / FileManager::kVehiclesFile);
+    const std::string shipmentsText = readFile(dir / FileManager::kShipmentsFile);
+    auto writeFile = [](const fs::path& path, const std::string& text) {
+        std::ofstream out(path);
+        out << text;
+    };
+    auto reset = [&]() {
+        writeFile(dir / FileManager::kVehiclesFile, vehiclesText);
+        writeFile(dir / FileManager::kShipmentsFile, shipmentsText);
+    };
+
+    // 1. Shipment references a vehicle that does not exist.
+    {
+        std::string broken = shipmentsText;
+        const std::string needle = ",5,InTransit,";
+        const std::size_t at = broken.find(needle);
+        CHECK(at != std::string::npos);
+        broken.replace(at, needle.size(), ",99,InTransit,");
+        writeFile(dir / FileManager::kShipmentsFile, broken);
+        ValidationResult result = FileManager::loadState(dir.string(), &world, loaded);
+        CHECK_FAILS(result, ValidationErrorCode::UnknownVehicle, std::string(FileManager::kShipmentsFile) + ":2 vehicleID");
+        CHECK(result.reason.find("V-99") != std::string::npos);
+        reset();
+    }
+
+    // 2. Vehicle points at a shipment that does not exist.
+    {
+        std::string broken = vehiclesText;
+        const std::string needle = ",InTransit,101";
+        const std::size_t at = broken.find(needle);
+        CHECK(at != std::string::npos);
+        broken.replace(at, needle.size(), ",InTransit,999");
+        writeFile(dir / FileManager::kVehiclesFile, broken);
+        ValidationResult result = FileManager::loadState(dir.string(), &world, loaded);
+        CHECK_FAILS(result, ValidationErrorCode::NotFound, std::string(FileManager::kVehiclesFile) + ":2 activeShipmentID");
+        reset();
+    }
+
+    // 3. Vehicle is Available but its shipment is still InTransit: statuses disagree.
+    {
+        std::string broken = vehiclesText;
+        const std::string needle = ",InTransit,101";
+        const std::size_t at = broken.find(needle);
+        CHECK(at != std::string::npos);
+        broken.replace(at, needle.size(), ",Available,0");
+        writeFile(dir / FileManager::kVehiclesFile, broken);
+        ValidationResult result = FileManager::loadState(dir.string(), &world, loaded);
+        CHECK(!result.valid);
+        CHECK(result.field == std::string(FileManager::kShipmentsFile) + ":2 vehicleID");
+        reset();
+    }
+
+    // 4. Shipment vehicle does not point back at the vehicle that claims it.
+    {
+        Scenario two;
+        CHECK_OK(two.service.createShipment(101, 1, 4, cargoOf({{"Iron", 10}}), OptimizationMode::MinimumFuel));
+        CHECK_OK(two.service.assignVehicle(101, 5));
+        CHECK_OK(two.service.dispatchShipment(101, 0));
+        CHECK_OK(two.service.markInTransit(101));
+        fs::path dirTwo = makeTempDir("crossfile_two");
+        CHECK_OK(FileManager::saveState(dirTwo.string(), two.service.state()));
+        // A second, existing vehicle claims the same active shipment while the
+        // shipment itself still references vehicle 5: the two directions disagree.
+        std::string brokenVeh = readFile(dirTwo / FileManager::kVehiclesFile);
+        brokenVeh += "6,400,500,InTransit,101\n";
+        writeFile(dirTwo / FileManager::kVehiclesFile, brokenVeh);
+        ValidationResult result = FileManager::loadState(dirTwo.string(), &world, loaded);
+        CHECK(!result.valid);
+        CHECK(result.field == std::string(FileManager::kVehiclesFile) + ":3 activeShipmentID");
+        fs::remove_all(dirTwo);
+    }
+
+    // 5. Two active shipments both claiming the same vehicle.
+    {
+        Scenario two;
+        CHECK_OK(two.service.createShipment(101, 1, 4, cargoOf({{"Iron", 5}}), OptimizationMode::MinimumFuel));
+        CHECK_OK(two.service.createShipment(102, 1, 4, cargoOf({{"Iron", 5}}), OptimizationMode::MinimumFuel));
+        CHECK_OK(two.service.assignVehicle(101, 5));
+        CHECK_OK(two.service.dispatchShipment(101, 0));
+        fs::path dirTwo = makeTempDir("crossfile_dup");
+        CHECK_OK(FileManager::saveState(dirTwo.string(), two.service.state()));
+        // Make shipment 102 also claim vehicle 5 (Assigned with vehicle 5).
+        std::string shipText = readFile(dirTwo / FileManager::kShipmentsFile);
+        const std::size_t lineStart = shipText.find("102,1,4,0,Created");
+        CHECK(lineStart != std::string::npos);
+        shipText.replace(lineStart, std::string("102,1,4,0,Created").size(), "102,1,4,5,Assigned");
+        writeFile(dirTwo / FileManager::kShipmentsFile, shipText);
+        ValidationResult result = FileManager::loadState(dirTwo.string(), &world, loaded);
+        CHECK(!result.valid);
+        CHECK(result.field.find(std::string(FileManager::kShipmentsFile) + ":3") == 0);
+        CHECK(result.field.find("vehicleID") != std::string::npos);
+        fs::remove_all(dirTwo);
+    }
+
+    // 6. A transaction that references an unknown shipment.
+    {
+        Scenario two;
+        CHECK_OK(two.service.createShipment(101, 1, 4, cargoOf({{"Iron", 10}}), OptimizationMode::MinimumFuel));
+        fs::path dirTwo = makeTempDir("crossfile_tx");
+        CHECK_OK(FileManager::saveState(dirTwo.string(), two.service.state()));
+        std::string txText = readFile(dirTwo / FileManager::kTransactionsFile);
+        // Append a transaction for a shipment that was never saved.
+        txText += "1,999,Purchase,100,0,orphan\n";
+        writeFile(dirTwo / FileManager::kTransactionsFile, txText);
+        ValidationResult result = FileManager::loadState(dirTwo.string(), &world, loaded);
+        CHECK_FAILS(result, ValidationErrorCode::NotFound, std::string(FileManager::kTransactionsFile) + ":2 shipmentID");
+        CHECK(result.reason.find("S-999") != std::string::npos);
+        fs::remove_all(dirTwo);
+    }
+
+    reset();
+    fs::remove_all(dir);
+}
+
+TEST(FileManager_RoundTripsTerminalShipmentsWithHistoricalVehicles) {
+    // A delivered shipment keeps its vehicle ID for history while the vehicle is
+    // released and may serve a newer shipment. Such a state is valid and must
+    // round-trip exactly (the cross-file check only ties active lifecycles).
+    Scenario fx;
+    CHECK_OK(fx.service.createShipment(101, 1, 4, cargoOf({{"Iron", 10}}), OptimizationMode::MinimumFuel));
+    CHECK_OK(fx.service.assignVehicle(101, 5));
+    CHECK_OK(fx.service.dispatchShipment(101, 0));
+    CHECK_OK(fx.service.markInTransit(101));
+    CHECK_OK(fx.service.markArrived(101, 120));
+    CHECK_OK(fx.service.markDelivered(101));  // vehicle 5 released, shipment keeps vehicleID 5
+    CHECK_EQ(fx.service.state().shipments.findShipment(101)->vehicleID, 5);
+    CHECK(fx.service.state().vehicles.findVehicle(5)->isAvailable());
+
+    // A second shipment now uses the same vehicle while the delivered one still
+    // references it historically.
+    CHECK_OK(fx.service.createShipment(102, 1, 4, cargoOf({{"Iron", 4}}), OptimizationMode::MinimumFuel));
+    CHECK_OK(fx.service.assignVehicle(102, 5));
+    CHECK_OK(fx.service.dispatchShipment(102, 30));
+    CHECK_OK(fx.service.markInTransit(102));
+    CHECK_OK(fx.service.rerouteShipment(102, 2, OptimizationMode::MinimumFuel, 40));
+
+    fs::path dir = makeTempDir("history_vehicle");
+    CHECK_OK(FileManager::saveState(dir.string(), fx.service.state()));
+    FakeWorld world = makeWorld();
+    LogisticsState loaded(&world);
+    CHECK_OK(FileManager::loadState(dir.string(), &world, loaded));
+    CHECK_EQ(FileManager::serializeState(loaded), FileManager::serializeState(fx.service.state()));
+    CHECK_EQ(loaded.shipments.findShipment(101)->status, ShipmentStatus::Delivered);
+    CHECK_EQ(loaded.shipments.findShipment(101)->vehicleID, 5);
+    CHECK_EQ(loaded.vehicles.findVehicle(5)->activeShipmentID, 102);
+    CHECK_EQ(loaded.vehicles.findVehicle(5)->status, VehicleStatus::InTransit);
+    fs::remove_all(dir);
+
+    // A cancelled shipment also holds no vehicle and round-trips.
+    Scenario cancelled;
+    CHECK_OK(cancelled.service.createShipment(201, 1, 4, cargoOf({{"Iron", 6}}), OptimizationMode::MinimumFuel));
+    CHECK_OK(cancelled.service.assignVehicle(201, 5));
+    CHECK_OK(cancelled.service.cancelShipment(201));
+    fs::path dirTwo = makeTempDir("history_cancelled");
+    CHECK_OK(FileManager::saveState(dirTwo.string(), cancelled.service.state()));
+    LogisticsState loadedTwo(&world);
+    CHECK_OK(FileManager::loadState(dirTwo.string(), &world, loadedTwo));
+    CHECK_EQ(FileManager::serializeState(loadedTwo), FileManager::serializeState(cancelled.service.state()));
+    CHECK(loadedTwo.vehicles.findVehicle(5)->isAvailable());
+    fs::remove_all(dirTwo);
+}
+
+TEST(Application_RejectsOutOfRangeTimeArgumentsWithoutTruncation) {
+    fs::path dir = makeTempDir("application_range");
+    {
+        std::ofstream planets(dir / "planets.csv");
+        planets << "planet_id,name\n1,Earth\n2,Moon\n4,Mars\n";
+    }
+    Application app(dir.string());
+    CHECK_OK(app.initialize());
+    // All three time arguments accept only int values. The 2147483900 values
+    // would wrap to a small negative/positive int if they were truncated.
+    std::istringstream input(
+        "dispatch S-101 2147483900\n"
+        "dispatch S-101 99999999999\n"
+        "dispatch S-101 -5\n"
+        "arrive S-101 2147483900\n"
+        "arrive S-101 99999999999\n"
+        "reroute S-101 2 2147483900\n"
+        "reroute S-101 2 99999999999\n"
+        "dispatch S-101 2147483647\n"
+        "quit\n");
+    std::ostringstream output;
+    CHECK_EQ(app.run(input, output), 0);
+    const std::string text = output.str();
+    CHECK(text.find("ERROR [dispatchTimeMinutes]: dispatchTimeMinutes is out of range") != std::string::npos);
+    CHECK(text.find("ERROR [arrivalTimeMinutes]: arrivalTimeMinutes is out of range") != std::string::npos);
+    CHECK(text.find("ERROR [timeMinutes]: timeMinutes is out of range") != std::string::npos);
+    // 99999999999 is out of range, not an integer error.
+    CHECK(text.find("must be an integer") == std::string::npos);
+    // Negative values are rejected by the parser as well (no truncation to a
+    // different value): they reach the service and fail on field time.
+    CHECK(text.find("ERROR [dispatchTimeMinutes]") != std::string::npos);
+    // INT_MAX itself parses; the shipment does not exist, so the error is about
+    // the shipment lookup, proving the argument was accepted, not truncated.
+    CHECK(text.find("ERROR [shipmentID]: shipment S-101 does not exist") != std::string::npos);
+    fs::remove_all(dir);
+}
+
+TEST(TransactionManager_HandlesMaxIDAndPreviewOverflow) {
+    TransactionManager ledger;
+    Transaction atMax;
+    atMax.transactionID = INT_MAX;
+    atMax.shipmentID = 101;
+    atMax.type = TransactionType::Sale;
+    atMax.amount = 10;
+    atMax.timestampMinutes = 1;
+    CHECK(ledger.canRecord());
+    CHECK_OK(ledger.restore(atMax));
+    CHECK_EQ(ledger.nextTransactionID(), INT_MAX);  // no wrap to a negative ID
+    CHECK(!ledger.canRecord());
+
+    int id = 0;
+    CHECK_FAILS(ledger.record(TransactionType::Sale, 101, 5, 2, "after max", id),
+                ValidationErrorCode::Overflow, "transactionID");
+    CHECK_EQ(ledger.size(), static_cast<std::size_t>(1));  // ledger unchanged
+    CHECK_EQ(ledger.totalByType(TransactionType::Sale), 10LL);
+    CHECK(ledger.find(INT_MAX) != nullptr);
+
+    // The ID boundary does not corrupt the ledger after a clear.
+    ledger.clear();
+    CHECK(ledger.canRecord());
+    CHECK_EQ(ledger.nextTransactionID(), 1);
+    CHECK_OK(ledger.record(TransactionType::Sale, 101, 5, 2, "fresh", id));
+    CHECK_EQ(id, 1);
+
+    // Accumulating totals must not silently overflow: a restore that would push
+    // the per-type total past LLONG_MAX is rejected and changes nothing.
+    TransactionManager big;
+    Transaction first;
+    first.transactionID = 1;
+    first.shipmentID = 101;
+    first.type = TransactionType::Sale;
+    first.amount = LLONG_MAX - 10;
+    first.timestampMinutes = 1;
+    CHECK_OK(big.restore(first));
+    Transaction second;
+    second.transactionID = 2;
+    second.shipmentID = 101;
+    second.type = TransactionType::Sale;
+    second.amount = 100;
+    second.timestampMinutes = 2;
+    CHECK_FAILS(big.restore(second), ValidationErrorCode::Overflow, "amount");
+    CHECK_EQ(big.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(big.totalByType(TransactionType::Sale), LLONG_MAX - 10);
+
+    // Recording the same overflowing amount is rejected too.
+    CHECK_FAILS(big.record(TransactionType::Sale, 101, 100, 3, "overflow", id),
+                ValidationErrorCode::Overflow, "amount");
+    CHECK_EQ(big.size(), static_cast<std::size_t>(1));
+
+    // A different type still accumulates normally.
+    CHECK_OK(big.record(TransactionType::Purchase, 101, 100, 3, "fine", id));
+    CHECK_EQ(big.totalByType(TransactionType::Purchase), 100LL);
+
+    // A negative reroute saving that would underflow the total is rejected.
+    TransactionManager savings;
+    Transaction saving;
+    saving.transactionID = 1;
+    saving.shipmentID = 101;
+    saving.type = TransactionType::RerouteExpense;
+    saving.amount = LLONG_MIN;
+    saving.timestampMinutes = 1;
+    CHECK_OK(savings.restore(saving));
+    Transaction moreSaving;
+    moreSaving.transactionID = 2;
+    moreSaving.shipmentID = 101;
+    moreSaving.type = TransactionType::RerouteExpense;
+    moreSaving.amount = -1;
+    moreSaving.timestampMinutes = 2;
+    CHECK_FAILS(savings.restore(moreSaving), ValidationErrorCode::Overflow, "amount");
+    CHECK_EQ(savings.totalByType(TransactionType::RerouteExpense), LLONG_MIN);
+}
+
+TEST(FileManager_LoadsLedgerWithIntMaxTransactionID) {
+    FakeWorld world = makeWorld();
+    LogisticsState state(&world);
+    Shipment s;
+    s.shipmentID = 101;
+    s.sourceID = 1;
+    s.destinationID = 4;
+    CHECK_OK(state.shipments.createShipment(s));
+    Transaction last;
+    last.transactionID = INT_MAX;
+    last.shipmentID = 101;
+    last.type = TransactionType::Sale;
+    last.amount = 5;
+    last.timestampMinutes = 1;
+    CHECK_OK(state.ledger.restore(last));
+    fs::path dir = makeTempDir("ledger_max");
+    CHECK_OK(FileManager::saveState(dir.string(), state));
+    LogisticsState loaded(&world);
+    CHECK_OK(FileManager::loadState(dir.string(), &world, loaded));
+    CHECK_EQ(loaded.ledger.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(loaded.ledger.find(INT_MAX)->amount, 5LL);
+    CHECK(!loaded.ledger.canRecord());
+    fs::remove_all(dir);
+}
+
 
 int main() {
     int failedTests = 0;

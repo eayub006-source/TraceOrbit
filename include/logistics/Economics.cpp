@@ -111,11 +111,20 @@ ValidationResult Economics::netProfit(long long sellingRevenue, long long purcha
     if (!check.valid) return check;
     check = InputValidation::validateNonNegative("transportCost", transportCost);
     if (!check.valid) return check;
-    check = InputValidation::validateNonNegative("otherExpenses", otherExpenses);
-    if (!check.valid) return check;
+    // otherExpenses is the accumulated reroute delta: negative is a genuine
+    // saving, but the effective transport expense must stay non-negative.
+    long long effectiveTransport = 0;
+    if (!InputValidation::checkedAdd(transportCost, otherExpenses, effectiveTransport)) {
+        return ValidationResult::fail(ValidationErrorCode::Overflow, "otherExpenses",
+                                      "effective transport expense overflows");
+    }
+    if (effectiveTransport < 0) {
+        return ValidationResult::fail(ValidationErrorCode::NegativeValue, "otherExpenses",
+                                      "otherExpenses saving exceeds transport cost; effective "
+                                      "transport expense would be negative");
+    }
     long long subtotal = 0;
-    if (!InputValidation::checkedAdd(purchaseCost, transportCost, subtotal) ||
-        !InputValidation::checkedAdd(subtotal, otherExpenses, subtotal)) {
+    if (!InputValidation::checkedAdd(purchaseCost, effectiveTransport, subtotal)) {
         return ValidationResult::fail(ValidationErrorCode::Overflow, "netProfit",
                                       "expense total overflows");
     }
@@ -158,8 +167,8 @@ ValidationResult Economics::summarize(const DoublyLinkedList<CargoItem>& cargo,
     if (!result.valid) return result;
     result = InputValidation::validateNonNegative("transportCost", transportCost);
     if (!result.valid) return result;
-    result = InputValidation::validateNonNegative("otherExpenses", otherExpenses);
-    if (!result.valid) return result;
+    // otherExpenses may be a negative reroute saving; netProfit validates that
+    // the effective transport expense stays non-negative.
     summary.transportCost = transportCost;
     summary.otherExpenses = otherExpenses;
     result = grossProfit(summary.sellingRevenue, summary.purchaseCost, summary.grossProfit);

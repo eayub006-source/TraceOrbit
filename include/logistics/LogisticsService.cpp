@@ -4,6 +4,7 @@
 
 #include "logistics/Economics.h"
 #include "logistics/InputValidation.h"
+#include "logistics/RouteContract.h"
 
 namespace {
 
@@ -85,17 +86,7 @@ ValidationResult LogisticsService::createShipment(int shipmentID, int sourceID, 
         }
 
         RouteResult route = routes_->findRoute(sourceID, destinationID, mode);
-        if (!route.reachable) {
-            return ValidationResult::fail(ValidationErrorCode::RouteUnavailable, "route",
-                                          "no route from planet " + std::to_string(sourceID) +
-                                              " to planet " + std::to_string(destinationID));
-        }
-        if (route.pathLength <= 0 || route.pathLength > MAX_PLANETS ||
-            route.path[0] != sourceID || route.path[route.pathLength - 1] != destinationID) {
-            return ValidationResult::fail(ValidationErrorCode::InvalidRoute, "route",
-                                          "routing returned a path that does not join source and destination");
-        }
-        check = InputValidation::validateTimeMinutes("plannedTravelMinutes", route.totalTimeMinutes);
+        check = RouteContract::validate(route, sourceID, destinationID);
         if (!check.valid) return check;
 
         Shipment shipment;
@@ -327,41 +318,63 @@ ValidationResult LogisticsService::rerouteShipment(int shipmentID, int currentPl
         }
 
         const int destinationID = shipment->destinationID;
+        // Baseline for the incremental expense is the route the shipment is
+        // actually on right now (updated by every previous reroute), not the
+        // originally planned route.
         const long long previousRouteCost = shipment->actualRouteCost;
         const long long previousOtherExpenses = shipment->otherExpenses;
 
         RouteResult route = routes_->findRoute(currentPlanetID, destinationID, mode);
-        if (!route.reachable) {
-            return ValidationResult::fail(ValidationErrorCode::RouteUnavailable, "route",
-                                          "no alternative route from planet " + std::to_string(currentPlanetID));
-        }
-        if (route.pathLength <= 0 || route.pathLength > MAX_PLANETS ||
-            route.path[0] != currentPlanetID || route.path[route.pathLength - 1] != destinationID) {
-            return ValidationResult::fail(ValidationErrorCode::InvalidRoute, "route",
-                                          "routing returned a path that does not join the current position and destination");
-        }
+        check = RouteContract::validate(route, currentPlanetID, destinationID, "currentPlanetID",
+                                        "destinationID");
+        if (!check.valid) return check;
 
         long long expense = 0;
         check = Economics::additionalRouteExpense(route.totalCost, previousRouteCost, expense);
         if (!check.valid) return check;
-        if (previousOtherExpenses + expense < 0) {
-            return ValidationResult::fail(ValidationErrorCode::NegativeValue, "otherExpenses",
-                                          "reroute saving would make accumulated route expenses negative");
+
+        // Accumulated route delta: positive = extra cost, negative = genuine saving.
+        long long accumulatedExpense = 0;
+        if (!InputValidation::checkedAdd(previousOtherExpenses, expense, accumulatedExpense)) {
+            return ValidationResult::fail(ValidationErrorCode::Overflow, "otherExpenses",
+                                          "accumulated reroute expenses overflow");
         }
+
+        // Checked long long arithmetic before narrowing to int; the sum must stay
+        // in [0, INT_MAX] or the reroute is rejected before any state changes.
+        long long expectedArrival = 0;
+        if (!InputValidation::checkedAdd(static_cast<long long>(timeMinutes), route.totalTimeMinutes,
+                                         expectedArrival)) {
+            return ValidationResult::fail(ValidationErrorCode::Overflow, "expectedArrivalTimeMinutes",
+                                          "expected arrival time overflows");
+        }
+        if (expectedArrival < 0 || expectedArrival > INT_MAX) {
+            return ValidationResult::fail(ValidationErrorCode::InvalidTime, "expectedArrivalTimeMinutes",
+                                          "expected arrival time must be between 0 and INT_MAX minutes");
+        }
+
+        // Build the replacement financials before mutating anything, so a rejected
+        // reroute leaves shipment state and undo/redo history untouched.
+        FinancialSummary summary;
+        check = Economics::summarize(shipment->cargoItems, shipment->transportCost, accumulatedExpense, summary);
+        if (!check.valid) return check;
 
         DoublyLinkedList<int> newRoute;
         for (int i = 0; i < route.pathLength; ++i) newRoute.pushBack(route.path[i]);
+
+        // Pre-check the ledger so an exhausted ID space does not fail mid-command.
+        if (!state_.ledger.canRecord()) {
+            return ValidationResult::fail(ValidationErrorCode::Overflow, "transactionID",
+                                          "no transaction ID remains: the ledger already holds the "
+                                          "maximum transaction ID (INT_MAX)");
+        }
+
         check = state_.shipments.setActualRoute(shipmentID, newRoute, route.networkVersion,
-                                                timeMinutes + static_cast<int>(route.totalTimeMinutes));
+                                                static_cast<int>(expectedArrival));
         if (!check.valid) return check;
 
         Shipment* updated = state_.shipments.findShipment(shipmentID);
         updated->actualRouteCost = route.totalCost;
-        updated->otherExpenses = previousOtherExpenses + expense;
-
-        FinancialSummary summary;
-        check = Economics::summarize(updated->cargoItems, updated->transportCost, updated->otherExpenses, summary);
-        if (!check.valid) return check;
         check = state_.shipments.setFinancials(shipmentID, summary);
         if (!check.valid) return check;
 

@@ -3,6 +3,7 @@
 #include "logistics/Economics.h"
 #include "logistics/InputValidation.h"
 #include "logistics/ProfitMaxHeap.h"
+#include "logistics/RouteContract.h"
 
 bool TradePrecedes::operator()(const TradeRecommendation& a, const TradeRecommendation& b) const {
     if (a.expectedNetProfit != b.expectedNetProfit) return a.expectedNetProfit > b.expectedNetProfit;
@@ -48,11 +49,11 @@ ValidationResult TradeOptimizer::evaluateTrade(int originPlanetID, int destinati
     }
 
     RouteResult route = routes_->findRoute(originPlanetID, destinationPlanetID, mode);
-    if (!route.reachable) {
-        return ValidationResult::fail(ValidationErrorCode::RouteUnavailable, "route",
-                                      "no route from planet " + std::to_string(originPlanetID) +
-                                          " to planet " + std::to_string(destinationPlanetID));
-    }
+    // The full routing contract is checked (reachable, path length/endpoints,
+    // non-negative fuel and cost, time in int range) before profit is derived.
+    check = RouteContract::validate(route, originPlanetID, destinationPlanetID, "originPlanetID",
+                                    "destinationPlanetID", "transportCost");
+    if (!check.valid) return check;
 
     TradeRecommendation trade;
     trade.originPlanetID = originPlanetID;
@@ -83,15 +84,28 @@ ValidationResult TradeOptimizer::evaluateTrade(int originPlanetID, int destinati
 ValidationResult TradeOptimizer::recommend(const std::string& resourceName, long long quantity,
                                            long long vehicleCapacity, OptimizationMode mode, int topK,
                                            DoublyLinkedList<TradeRecommendation>& outRanked) const {
+    // All argument checks run before the market is read, so invalid input is
+    // rejected the same way whether the market is empty or full.
     if (topK <= 0) {
-        return ValidationResult::fail(ValidationErrorCode::NonPositiveQuantity, "topK",
+        return ValidationResult::fail(ValidationErrorCode::InvalidCount, "topK",
                                       "topK must be greater than zero");
     }
-    ValidationResult check = InputValidation::validatePositiveID("vehicleCapacity", vehicleCapacity);
+    ValidationResult check = InputValidation::validateQuantity(quantity);
     if (!check.valid) return check;
-    if (market_ == nullptr) {
-        return ValidationResult::fail(ValidationErrorCode::NotConnected, "market",
-                                      "marketplace is not connected");
+    check = InputValidation::validateResourceName(resourceName);
+    if (!check.valid) return check;
+    // A vehicle capacity is a weight limit, not a shipment ID, so it gets its own field and code.
+    if (vehicleCapacity <= 0) {
+        return ValidationResult::fail(ValidationErrorCode::NonPositiveQuantity, "vehicleCapacity",
+                                      "vehicleCapacity must be greater than zero");
+    }
+    if (market_ == nullptr || routes_ == nullptr || inventory_ == nullptr) {
+        return ValidationResult::fail(ValidationErrorCode::NotConnected, "optimizer",
+                                      "trade optimizer dependencies are not connected");
+    }
+    if (inventory_->findResource(resourceName) == nullptr) {
+        return ValidationResult::fail(ValidationErrorCode::UnknownResource, "resourceName",
+                                      "resource '" + resourceName + "' is not registered");
     }
 
     DoublyLinkedList<MarketQuote> quotes = market_->quotesForResource(resourceName);
